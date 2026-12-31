@@ -76,6 +76,7 @@ const AVADA_KEDAVRA_IDENTIFIER: number = 42;
 const AIR_PLAY_IDENTIFIER: number = 7567;
 
 const STARTUP_RETRY_DELAY_MS: number = 60000;
+const LISTENER_RETRY_DELAY_MS: number = 5000;
 
 /**
  * Platform Accessory
@@ -100,6 +101,8 @@ export class AppleTVEnhancedAccessory {
     private homeInputService: Service | undefined = undefined;
     private readonly inputs: IInputs = {};
     private lastNonZeroVolume: number = 50;
+    private latestPowerEvent?: NodePyATVDeviceEvent;
+    private listenerRetry?: NodeJS.Timeout;
     private readonly log: PrefixLogger;
     private mediaConfigs: TMediaConfigs | undefined = undefined;
     private readonly mediaTypeServices: Partial<Record<NodePyATVMediaType, Service>> = {};
@@ -126,21 +129,12 @@ export class AppleTVEnhancedAccessory {
 
         this.log.debug(`Accessory Config: ${JSON.stringify(this.config)}`);
 
-        const credentials: string | undefined = this.getCredentials();
-        this.device = CustomPyAtvInstance.deviceAdvanced({
-            mac: this.accessory.context.mac as string,
-            airplayCredentials: credentials,
-            companionCredentials: credentials,
-        })!;
+        this.device = this.createDevice()!;
 
         const pairingRequired = async (): Promise<void> => {
             return this.pair(this.device.mac!, this.device.name).then((c) => {
                 this.setCredentials(c);
-                this.device = CustomPyAtvInstance.deviceAdvanced({
-                    mac: this.device.mac!,
-                    airplayCredentials: c,
-                    companionCredentials: c,
-                })!;
+                this.device = this.createDevice()!;
                 this.log.success('Paring was successful. Add it to your home in the Home app: com.apple.home://launch');
             });
         };
@@ -175,6 +169,8 @@ export class AppleTVEnhancedAccessory {
 
     public async stop(): Promise<void> {
         this.log.info('Stopping ...');
+        clearTimeout(this.listenerRetry);
+        this.latestPowerEvent = undefined;
         this.rocketRemote?.close().catch(() => {
             this.log.error('Failed to close connection.');
         });
@@ -390,6 +386,15 @@ remaining)`);
             this.service!.addLinkedService(s);
             this.customPyatvCommandServices[name] = s;
         }
+    }
+
+    private createDevice(): NodePyATVDevice | undefined {
+        const credentials: string | undefined = this.getCredentials();
+        return CustomPyAtvInstance.deviceAdvanced({
+            mac: this.mac,
+            airplayCredentials: credentials,
+            companionCredentials: credentials,
+        });
     }
 
     private createDeviceStateSensors(currentDeviceState: NodePyATVDeviceState | null): void {
@@ -615,7 +620,7 @@ from ${appConfigs[app.id].visibilityState} to ${value}.`);
             event: Error | NodePyATVDeviceEvent,
             listener: (event: NodePyATVDeviceEvent) => Promise<void> | void,
         ): void => {
-            if (!(event instanceof Error)) {
+            if (!(event instanceof Error) && event.device === this.device) {
                 if (this.offline && event.value !== null) {
                     this.log.success('Reestablished the connection');
                     this.offline = false;
@@ -664,17 +669,18 @@ from ${appConfigs[app.id].visibilityState} to ${value}.`);
             }
         }
 
-        this.device.once('error', ((e: Error | NodePyATVDeviceEvent): void => {
+        this.device.once('error', (e: Error | NodePyATVDeviceEvent): void => {
             this.log.debug(e as unknown as string);
             this.offline = true;
+            this.latestPowerEvent = undefined;
             this.log.warn('Lost connection. Trying to reconnect ...');
 
             this.log.debug('Removing all event listeners ...');
             this.device.removeAllListeners();
             this.log.debug('Removed all event listeners successfully.');
 
-            setTimeout(this.createListeners.bind(this), 5000);
-        }).bind(this));
+            this.scheduleListenerRetry();
+        });
     }
 
     private createMediaTypeSensors(currentMediaType: NodePyATVMediaType | null): void {
@@ -1187,18 +1193,23 @@ plugin after you have fixed the root cause. Enable debug logging to see the orig
     private async handleActiveUpdate(event: NodePyATVDeviceEvent): Promise<void> {
         const WAIT_MAX_FOR_STATES: number = 20; // seconds
         const STEPS: number = 500; // milliseconds
-        if (event.value === null) {
+        if (event.value !== 'on' && event.value !== 'off') {
             return;
         }
+        // A disconnect or a newer power event supersedes any media reads still in flight.
+        this.latestPowerEvent = event;
         const value: 0 | 1 =
             event.value === 'on' ? this.platform.characteristic.Active.ACTIVE : this.platform.characteristic.Active.INACTIVE;
         this.log.info(`New Active State: ${event.value}`);
         if (value === this.platform.characteristic.Active.ACTIVE) {
-            for (let i: number = STEPS; i <= WAIT_MAX_FOR_STATES * 1000; i += STEPS) {
+            for (let i: number = STEPS; i <= WAIT_MAX_FOR_STATES * 1000 && this.latestPowerEvent === event; i += STEPS) {
                 let mediaType: NodePyATVMediaType | null = null;
                 let deviceState: NodePyATVDeviceState | null = null;
                 try {
-                    const state: NodePyATVState = await this.device.getState();
+                    const state: NodePyATVState = await event.device.getState();
+                    if (this.latestPowerEvent !== event) {
+                        return;
+                    }
                     mediaType = state.mediaType;
                     deviceState = state.deviceState;
                 } catch (error: unknown) {
@@ -1237,7 +1248,9 @@ plugin after you have fixed the root cause. Enable debug logging to see the orig
                 s.updateCharacteristic(this.platform.characteristic.MotionDetected, false);
             }
         }
-        this.service!.updateCharacteristic(this.platform.characteristic.Active, value);
+        if (this.latestPowerEvent === event) {
+            this.service!.updateCharacteristic(this.platform.characteristic.Active, value);
+        }
     }
 
     private async handleConfiguredNameGet(): Promise<Nullable<CharacteristicValue>> {
@@ -1620,6 +1633,21 @@ media-src * \'self\'');
         }
 
         return credentials;
+    }
+
+    private scheduleListenerRetry(): void {
+        this.listenerRetry = setTimeout(() => {
+            this.listenerRetry = undefined;
+            // node-pyatv suppresses unchanged values. A fresh cache lets the initial 'off' confirm reconnection.
+            const device: NodePyATVDevice | undefined = this.createDevice();
+            if (device === undefined) {
+                this.log.warn('Apple TV unavailable. Retrying the connection ...');
+                this.scheduleListenerRetry();
+                return;
+            }
+            this.device = device;
+            this.createListeners();
+        }, LISTENER_RETRY_DELAY_MS);
     }
 
     private setAppConfigs(value: AppConfigs): void {
